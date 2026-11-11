@@ -443,8 +443,8 @@ install_python_deps() {
 
     log_step "DEPS" "Installing Python dependencies..."
 
-    if [ ! -f "requirements.txt" ]; then
-        log_error "requirements.txt not found"
+    if [ ! -f "requirements.txt" ] || [ ! -f "requirements.lock" ]; then
+        log_error "requirements.txt or requirements.lock not found"
         return 1
     fi
 
@@ -464,6 +464,7 @@ install_python_deps() {
     /usr/bin/python3 -m pip install --ignore-installed \
         --target="$full_target" \
         -r requirements.txt \
+        -c requirements.lock \
         --no-warn-script-location \
         --quiet
 

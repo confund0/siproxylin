@@ -1,0 +1,9 @@
+# Siproxylin build tools (not bundled in the AppImage)
+#
+# The app packages are in requirements.txt. That file is installed into
+# the AppImage and by the Windows installer, so build tools do not go there.
+#
+# Local build venv: pip install -r requirements.txt -r requirements-build.txt
+
+# Bundles the system libraries into the AppImage (build-appimage.sh)
+appimage-builder>=1.1.0

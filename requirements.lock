@@ -1,0 +1,53 @@
+# Exact versions of the app packages for Linux (Python 3.11, Debian 12).
+# Used as a constraints file: pip install -r requirements.txt -c requirements.lock
+# The AppImage build and the local chroot venv install these versions.
+# Windows does not use this file (other slixmpp version).
+#
+# To upgrade a package: change its version here, test in the chroot venv,
+# then commit. Keep requirements.txt lower bounds at or below these versions.
+
+aiodns==4.0.0
+aiohappyeyeballs==2.6.1
+aiohttp==3.14.5
+aiohttp_socks==0.12.0
+aiosignal==1.4.0
+annotated-types==0.7.0
+attrs==26.1.0
+cffi==2.0.0
+cryptography==50.0.2
+DoubleRatchet==1.3.0
+elementpath==5.1.1
+frozenlist==1.8.0
+grpcio==1.80.0
+grpcio-tools==1.80.0
+idna==3.20
+multidict==7.2.1
+Oldmemo==2.1.0
+OMEMO==2.1.0
+propcache==0.4.1
+protobuf==6.33.6
+pyasn1==0.6.5
+pyasn1_modules==0.4.2
+pycares==5.0.1
+pycparser==3.0
+pydantic==2.13.3
+pydantic_core==2.46.3
+pyenchant==3.3.0
+PySide6==6.11.0
+PySide6_Addons==6.11.0
+PySide6_Essentials==6.11.0
+python-socks==2.8.1
+python-vlc==3.0.21203
+PyYAML==6.0.3
+qasync==0.28.0
+setuptools==84.2.1
+shiboken6==6.11.0
+slixmpp==1.17.0
+slixmpp-omemo==2.1.0
+Twomemo==2.1.0
+typing_extensions==4.15.0
+typing-inspection==0.4.2
+X3DH==1.3.0
+XEdDSA==1.2.0
+xmlschema==4.3.1
+yarl==1.25.1
