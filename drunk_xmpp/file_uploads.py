@@ -240,24 +240,19 @@ class FileUploadMixin:
 
         # Encrypt the message
         try:
-            messages, encryption_errors = await xep_0384.encrypt_message(stanza, recipient_jids)
+            encrypted_msg, encryption_errors = await xep_0384.encrypt_message(stanza, recipient_jids)
 
             if encryption_errors:
                 self.logger.warning(f"Encryption errors: {encryption_errors}")
 
-            if not messages:
+            if encrypted_msg is None:
                 raise RuntimeError("Encryption produced no messages")
 
-            # Send all encrypted versions
-            for namespace, encrypted_msg in messages.items():
-                encrypted_msg['eme']['namespace'] = namespace
-                encrypted_msg['eme']['name'] = self['xep_0380'].mechanisms.get(namespace, 'OMEMO')
+            # Copy origin-id from original stanza to encrypted message (for deduplication)
+            encrypted_msg['origin_id']['id'] = stanza['id']
 
-                # Copy origin-id from original stanza to encrypted message (for deduplication)
-                encrypted_msg['origin_id']['id'] = stanza['id']
-
-                encrypted_msg.send()
-                self.logger.info(f"OMEMO-encrypted file sent to MUC {room_jid} (namespace: {namespace}): {file_name}")
+            encrypted_msg.send()
+            self.logger.info(f"OMEMO-encrypted file sent to MUC {room_jid} (namespace: {encrypted_msg['eme']['namespace']}): {file_name}")
 
             # Return the original stanza ID for tracking/deduplication
             return stanza['id']
@@ -426,27 +421,22 @@ class FileUploadMixin:
 
         # Encrypt the message
         try:
-            messages, encryption_errors = await xep_0384.encrypt_message(stanza, {recipient_jid})
+            encrypted_msg, encryption_errors = await xep_0384.encrypt_message(stanza, {recipient_jid})
 
             if encryption_errors:
                 self.logger.warning(f"Encryption errors: {encryption_errors}")
 
-            if not messages:
+            if encrypted_msg is None:
                 raise RuntimeError("Encryption produced no messages")
 
-            # Send all encrypted versions
-            for namespace, encrypted_msg in messages.items():
-                encrypted_msg['eme']['namespace'] = namespace
-                encrypted_msg['eme']['name'] = self['xep_0380'].mechanisms.get(namespace, 'OMEMO')
+            # OOB extension not used with OMEMO - clients expect aesgcm:// URLs (XEP-0454)
+            # For now, encrypted attachments will show as clickable URLs only
 
-                # OOB extension not used with OMEMO - clients expect aesgcm:// URLs (XEP-0454)
-                # For now, encrypted attachments will show as clickable URLs only
+            # Copy origin-id from original stanza to encrypted message (for deduplication)
+            encrypted_msg['origin_id']['id'] = stanza['id']
 
-                # Copy origin-id from original stanza to encrypted message (for deduplication)
-                encrypted_msg['origin_id']['id'] = stanza['id']
-
-                encrypted_msg.send()
-                self.logger.info(f"OMEMO-encrypted attachment sent to {jid} (namespace: {namespace}): {file_name}")
+            encrypted_msg.send()
+            self.logger.info(f"OMEMO-encrypted attachment sent to {jid} (namespace: {encrypted_msg['eme']['namespace']}): {file_name}")
 
             # Return the original stanza ID for tracking/deduplication
             return stanza['id']

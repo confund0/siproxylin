@@ -31,13 +31,14 @@ import logging
 import asyncio
 import inspect
 import json
+import secrets
 import sys
 import traceback
 import warnings
 from copy import copy
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Callable, FrozenSet, Set, Any, Tuple
+from typing import Dict, List, Optional, Callable, FrozenSet, Set, Any, Tuple, Union
 from dataclasses import dataclass, field
 from xml.etree import ElementTree as ET
 
@@ -63,6 +64,7 @@ from slixmpp.jid import JID, InvalidJID
 from slixmpp.stanza import Message
 from slixmpp.exceptions import IqError, IqTimeout, PresenceError
 from slixmpp.plugins import register_plugin
+from slixmpp.xmlstream import tostring
 
 # Proxy support using python-socks library (supports HTTP CONNECT and SOCKS5)
 try:
@@ -72,7 +74,7 @@ except ImportError:
     PROXY_AVAILABLE = False
 
 # OMEMO imports
-from omemo.session_manager import MessageNotForUs, SenderNotFound
+from omemo.session_manager import EncryptionError, MessageNotForUs, SenderNotFound
 from omemo.storage import Storage, Maybe, Just, Nothing
 from omemo.types import JSONType, DeviceInformation
 import oldmemo
@@ -241,6 +243,8 @@ class XEP_0384Impl(XEP_0384):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.__storage: Storage
+        # Body of our sent group chat messages by stanza id, for the reflection
+        self._muc_reflection_cache: Dict[str, bytes] = {}
 
     def plugin_init(self) -> None:
         # Accept either a Storage object (for DB backend) or json_file_path (for file backend)
@@ -292,13 +296,89 @@ class XEP_0384Impl(XEP_0384):
                 TrustLevel.TRUSTED.value
             )
 
+    async def encrypt_message(
+        self,
+        stanza: Message,
+        recipient_jids: Union[JID, Set[JID]],
+        identifier: Optional[str] = None
+    ) -> Tuple[Optional[Message], FrozenSet[EncryptionError]]:
+        """
+        Encrypt the body of a message stanza for both OMEMO versions in one stanza.
+
+        A device on the 0.3 device list gets 0.3, any other device omemo:2 (SCE
+        envelope). Old slixmpp-omemo clients are on the omemo:2 list too, but
+        cannot read it. Returns a copy of the stanza (same id) with only the
+        OMEMO elements, a fallback body, the store hint and the EME element,
+        and the errors of the session manager. No body: (None, no errors). No
+        device got a key: (None, the errors).
+        """
+        if isinstance(recipient_jids, JID):
+            recipient_jids = {recipient_jids}
+        if not recipient_jids:
+            raise ValueError("At least one JID must be specified")
+        body = stanza.get("body", None)
+        if not body:
+            return None, frozenset()
+
+        await self.refresh_device_lists(recipient_jids)
+
+        old_ns = oldmemo.oldmemo.NAMESPACE
+        two_ns = twomemo.twomemo.NAMESPACE
+        plaintexts = {old_ns: body.encode("utf-8"), two_ns: self._sce_envelope(body, stanza)}
+        session_manager = await self.get_session_manager()
+        messages, encryption_errors = await session_manager.encrypt(
+            frozenset(JID(jid).bare for jid in recipient_jids),
+            plaintexts,
+            backend_priority_order=[old_ns, two_ns],
+            identifier=identifier
+        )
+
+        # A version whose devices all failed (no bundle, key exchange) has no keys:
+        # leave it out, an element without keys breaks the schema
+        messages = [m for m in messages if m.keys]
+        if not messages:
+            return None, encryption_errors
+
+        encrypted = copy(stanza)
+        encrypted.clear()
+        for message in sorted(messages, key=lambda m: m.namespace != old_ns):  # 0.3 first
+            if message.namespace == old_ns:
+                encrypted.append(oldmemo.etree.serialize_message(message))
+            else:
+                encrypted.append(twomemo.etree.serialize_message(message))
+        encrypted["body"] = self.fallback_message
+        encrypted.enable("store")
+        # EME (XEP-0380): 0.3 if a device gets 0.3, else omemo:2
+        eme_ns = old_ns if any(m.namespace == old_ns for m in messages) else two_ns
+        encrypted["eme"]["namespace"] = eme_ns
+        encrypted["eme"]["name"] = self.xmpp["xep_0380"].mechanisms.get(eme_ns, "OMEMO")
+
+        if encrypted.get_type() == "groupchat":
+            # The room sends our message back without a key for this device
+            self._muc_reflection_cache[encrypted["id"]] = plaintexts[old_ns]
+        return encrypted, encryption_errors
+
+    def _sce_envelope(self, body: str, stanza: Message) -> bytes:
+        """
+        XEP-0420 envelope for omemo:2: the body, random rpad, <from> our bare JID,
+        <to> the room only in a group chat (as bisat does).
+        """
+        envelope = ET.Element(f"{{{SCE_NS}}}envelope")
+        content = ET.SubElement(envelope, f"{{{SCE_NS}}}content")
+        ET.SubElement(content, "{jabber:client}body").text = body
+        ET.SubElement(envelope, f"{{{SCE_NS}}}rpad").text = secrets.token_hex(secrets.randbelow(16) + 1)
+        ET.SubElement(envelope, f"{{{SCE_NS}}}from", jid=self.xmpp.boundjid.bare)
+        if stanza.get_type() == "groupchat":
+            ET.SubElement(envelope, f"{{{SCE_NS}}}to", jid=stanza.get_to().bare)
+        return tostring(envelope).encode("utf-8")
+
     async def decrypt_message(self, stanza: Message) -> Tuple[Message, DeviceInformation]:
         """
         Decrypt an OMEMO message with a 0.3 element, an omemo:2 element or both.
 
         slixmpp-omemo 2.1 drops a stanza with both elements and cannot read
         omemo:2 (no SCE). The omemo:2 element is tried first; if it has no key
-        for us, the 0.3 element. Returns a copy of the stanza (decrypted body
+        for us or is broken, the 0.3 element. Returns a copy of the stanza (decrypted body
         instead of the fallback body) and the sender device, like the library.
         A failed SCE check raises ValueError.
         """
@@ -329,29 +409,33 @@ class XEP_0384Impl(XEP_0384):
 
         session_manager = await self.get_session_manager()
         namespace = None
-        not_for_us = None
+        skipped = None  # error of the last element that was skipped
         for ns, elt in elements.items():
             if ns == twomemo.twomemo.NAMESPACE:
-                message = twomemo.etree.parse_message(elt, sender_bare_jid)
+                try:
+                    message = twomemo.etree.parse_message(elt, sender_bare_jid)
+                except ValueError as e:  # also the schema error, for example no <keys>
+                    skipped = e
+                    continue
             else:
                 message = await oldmemo.etree.parse_message(
                     elt, sender_bare_jid, self.xmpp.boundjid.bare, session_manager)
             try:
                 plaintext, device_information = (await session_manager.decrypt(message))[:2]
             except MessageNotForUs as e:
-                not_for_us = e
+                skipped = e
                 continue
             namespace = ns
             break
 
         if namespace is None:
             # Our own group chat message comes back without a key for us: take the
-            # plaintext from the library cache (filled by encrypt_message, 0.3 body)
+            # body from our cache (filled by encrypt_message)
             if not is_groupchat:
-                raise not_for_us
-            plaintext = self._XEP_0384__muc_reflection_cache.pop(stanza["id"], None)
+                raise skipped
+            plaintext = self._muc_reflection_cache.pop(stanza["id"], None)
             if plaintext is None:
-                raise not_for_us
+                raise skipped
             namespace = oldmemo.oldmemo.NAMESPACE
             device_information = (await session_manager.get_own_device_information())[0]
 
@@ -2791,7 +2875,8 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
     def _set_resend_fields(self, msg, message_id: Optional[str], delay: Optional[datetime]):
         """
         For a resend: use the given message ID and add a delay stamp (XEP-0203).
-        Call it before origin-id is set. For OMEMO, call it on the encrypted stanza.
+        Call it before origin-id is set. For OMEMO, set the ID on the source stanza
+        (encryption keeps it) and the delay stamp on the encrypted stanza.
         """
         if message_id:
             msg['id'] = message_id
@@ -2856,8 +2941,7 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
         Args:
             room_jid: Room JID
             message: Message text to encrypt
-            message_id: Optional message ID (a resend uses the ID of the first send).
-                Only the last encrypted stanza gets it (its ID is the return value).
+            message_id: Optional message ID (a resend uses the ID of the first send)
             delay: Optional original send time with time zone (a resend adds a delay stamp)
 
         Returns:
@@ -2925,47 +3009,38 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
         for jid in recipient_jids:
             await session_manager.refresh_device_lists(jid.bare)
 
+        # Resend: the id goes on the source, so the encrypted stanza and the
+        # reflection cache get it too
+        self._set_resend_fields(stanza, message_id, None)
+
         # Encrypt the message
         try:
-            messages, encryption_errors = await xep_0384.encrypt_message(stanza, recipient_jids)
+            encrypted_msg, encryption_errors = await xep_0384.encrypt_message(stanza, recipient_jids)
 
             if encryption_errors:
                 self.logger.warning(f"Encryption errors: {encryption_errors}")
 
-            if not messages:
+            if encrypted_msg is None:
                 raise RuntimeError("Encryption produced no messages")
 
-            # Send all encrypted versions and capture last message ID
-            last_msg_id = None
-            for i, (namespace, encrypted_msg) in enumerate(messages.items()):
-                encrypted_msg['eme']['namespace'] = namespace
-                encrypted_msg['eme']['name'] = self['xep_0380'].mechanisms.get(namespace, 'OMEMO')
+            # Resend: the delay stamp goes in the outer (plain) stanza
+            self._set_resend_fields(encrypted_msg, None, delay)
 
-                # Resend: the delay stamp goes in the outer (plain) stanza
-                new_id = message_id if i == len(messages) - 1 else None
-                if new_id and new_id != encrypted_msg['id']:
-                    # slixmpp-omemo keeps the plain text of the reflection by stanza ID
-                    cache = getattr(xep_0384, '_XEP_0384__muc_reflection_cache', None)
-                    if cache is not None and encrypted_msg['id'] in cache:
-                        cache[new_id] = cache.pop(encrypted_msg['id'])
-                self._set_resend_fields(encrypted_msg, new_id, delay)
+            # Add origin-id for message tracking and editing (XEP-0359)
+            encrypted_msg['origin_id']['id'] = encrypted_msg['id']
 
-                # Add origin-id for message tracking and editing (XEP-0359)
-                encrypted_msg['origin_id']['id'] = encrypted_msg['id']
+            # Request delivery receipt and chat markers (XEP-0184, XEP-0333)
+            encrypted_msg['request_receipt'] = True
+            encrypted_msg['markable'] = True
 
-                # Request delivery receipt and chat markers (XEP-0184, XEP-0333)
-                encrypted_msg['request_receipt'] = True
-                encrypted_msg['markable'] = True
-
-                encrypted_msg.send()
-                last_msg_id = encrypted_msg['id']
-                self.logger.info(f"OMEMO-encrypted message sent to {room_jid} (namespace: {namespace}, id: {last_msg_id})")
+            encrypted_msg.send()
+            msg_id = encrypted_msg['id']
+            self.logger.info(f"OMEMO-encrypted message sent to {room_jid} (namespace: {encrypted_msg['eme']['namespace']}, id: {msg_id})")
 
             # Request server ACK (XEP-0198)
-            if last_msg_id:
-                self._track_server_ack(last_msg_id)
+            self._track_server_ack(msg_id)
 
-            return last_msg_id
+            return msg_id
 
         except Exception as e:
             self.logger.exception(f"Failed to encrypt message: {e}")
@@ -3016,8 +3091,7 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
         Args:
             jid: User JID (can be full or bare)
             message: Message text to encrypt
-            message_id: Optional message ID (a resend uses the ID of the first send).
-                Only the last encrypted stanza gets it (its ID is the return value).
+            message_id: Optional message ID (a resend uses the ID of the first send)
             delay: Optional original send time with time zone (a resend adds a delay stamp)
 
         Returns:
@@ -3055,41 +3129,37 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
         session_manager = await xep_0384.get_session_manager()
         await session_manager.refresh_device_lists(recipient_jid.bare)
 
+        # Resend: the id goes on the source, the encrypted stanza keeps it
+        self._set_resend_fields(stanza, message_id, None)
+
         # Encrypt the message
         try:
-            messages, encryption_errors = await xep_0384.encrypt_message(stanza, {recipient_jid})
+            encrypted_msg, encryption_errors = await xep_0384.encrypt_message(stanza, {recipient_jid})
 
             if encryption_errors:
                 self.logger.warning(f"Encryption errors: {encryption_errors}")
 
-            if not messages:
+            if encrypted_msg is None:
                 raise RuntimeError("Encryption produced no messages")
 
-            # Send all encrypted versions and capture last message ID
-            last_msg_id = None
-            for i, (namespace, encrypted_msg) in enumerate(messages.items()):
-                encrypted_msg['eme']['namespace'] = namespace
-                encrypted_msg['eme']['name'] = self['xep_0380'].mechanisms.get(namespace, 'OMEMO')
+            # Resend: the delay stamp goes in the outer (plain) stanza
+            self._set_resend_fields(encrypted_msg, None, delay)
 
-                # Resend: the delay stamp goes in the outer (plain) stanza
-                self._set_resend_fields(encrypted_msg, message_id if i == len(messages) - 1 else None, delay)
+            # Add origin-id for message tracking and editing (XEP-0359)
+            encrypted_msg['origin_id']['id'] = encrypted_msg['id']
 
-                # Add origin-id for message tracking and editing (XEP-0359)
-                encrypted_msg['origin_id']['id'] = encrypted_msg['id']
+            # Request delivery receipt and chat markers on encrypted message (XEP-0184, XEP-0333)
+            encrypted_msg['request_receipt'] = True
+            encrypted_msg['markable'] = True
 
-                # Request delivery receipt and chat markers on encrypted message (XEP-0184, XEP-0333)
-                encrypted_msg['request_receipt'] = True
-                encrypted_msg['markable'] = True
-
-                encrypted_msg.send()
-                last_msg_id = encrypted_msg['id']
-                self.logger.info(f"OMEMO-encrypted private message sent to {jid} (namespace: {namespace}, id: {last_msg_id})")
+            encrypted_msg.send()
+            msg_id = encrypted_msg['id']
+            self.logger.info(f"OMEMO-encrypted private message sent to {jid} (namespace: {encrypted_msg['eme']['namespace']}, id: {msg_id})")
 
             # Request server ACK (XEP-0198)
-            if last_msg_id:
-                self._track_server_ack(last_msg_id)
+            self._track_server_ack(msg_id)
 
-            return last_msg_id
+            return msg_id
 
         except Exception as e:
             self.logger.exception(f"Failed to encrypt private message: {e}")

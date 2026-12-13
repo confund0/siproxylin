@@ -5,6 +5,8 @@
 # bob08 is an omemo:2-only device of bob. --first 03 gives a device on both
 # lists the 0.3 element; then only bob08 of bob is in the omemo:2 element.
 # bob08 and bobdual (both versions) send as bob: bob gets the sent carbons.
+# At the end drunk_xmpp sends: one stanza, 0.3 for each device on the 0.3
+# list, omemo:2 for the others (carol08, bob08).
 accounts:
   alice: {}
   bob: {}
@@ -90,6 +92,15 @@ steps:
     timeout: 3
     expect_fail: true
 
+  # both elements, the omemo:2 element has no <keys> (schema error): bob
+  # decrypts the 0.3 element
+  - caroldual: send --first 03 --drop-keys all ${jid.bob} t12 broken omemo2 $RUN
+    save: t12
+    expect: {elements: [omemo03, omemo2], omemo2_keys: {}, omemo03_keys~: "bob@localhost"}
+  - bob: wait message
+    match: {id: "${t12.msg_id}"}
+    expect: {body: "t12 broken omemo2 $RUN", encrypted: true, decrypt_failed: false}
+
   # group chat: omemo:2 with SCE <to> = room
   - bob: join ${room.g} bob
   - bob: wait muc_joined
@@ -108,3 +119,52 @@ steps:
   - bob: wait message
     match: {id: "${t11.msg_id}"}
     expect: {decrypt_failed: true, body!~: "t11 group no to"}
+
+  # drunk_xmpp (bob) sends to the group chat: carol08 decrypts omemo:2 with
+  # SCE <to> = room; bob's own reflection shows the body
+  - bob: sendmucenc ${room.g} s4 group from bob $RUN
+    save: s4
+  - carol08: wait message
+    match: {id: "${s4.msg_id}"}
+    expect: {version: omemo2, body: "s4 group from bob $RUN", sce_from: "${jid.bob}",
+             sce_to: "${room.g}", decrypt_failed: false}
+  - bob: wait message
+    match: {room: "${room.g}", body: "s4 group from bob $RUN"}
+    expect: {id: "${s4.msg_id}", nick: bob, decrypt_failed: false}
+
+  # drunk_xmpp (alice) sends 1:1. carol08 (omemo:2 only) gets omemo:2 with
+  # SCE from = alice and no <to>; carol03 (0.3 only) and caroldual (both)
+  # get 0.3 from the same stanza
+  - alice: sendenc ${jid.carol08} s1 alice to carol $RUN
+    save: s1
+  - carol08: wait message
+    match: {id: "${s1.msg_id}"}
+    expect: {version: omemo2, body: "s1 alice to carol $RUN", sce_from: "${jid.alice}",
+             sce_to!~: "@", elements: [omemo03, omemo2], decrypt_failed: false}
+  - carol03: wait message
+    match: {id: "${s1.msg_id}"}
+    expect: {version: omemo03, body: "s1 alice to carol $RUN"}
+  - caroldual: wait message
+    match: {id: "${s1.msg_id}"}
+    expect: {version: omemo03, body: "s1 alice to carol $RUN"}
+
+  # bob has drunk_xmpp, bob08 (omemo:2 only) and bobdual: all decrypt one stanza
+  - alice: sendenc ${jid.bob} s2 alice to bob $RUN
+    save: s2
+  - bob: wait message
+    match: {id: "${s2.msg_id}"}
+    expect: {body: "s2 alice to bob $RUN", encrypted: true, decrypt_failed: false}
+  - bob08: wait message
+    match: {id: "${s2.msg_id}"}
+    expect: {version: omemo2, body: "s2 alice to bob $RUN", elements: [omemo03, omemo2]}
+  - bobdual: wait message
+    match: {id: "${s2.msg_id}"}
+    expect: {version: omemo03, body: "s2 alice to bob $RUN"}
+
+  # resend (the app's message retry) to an omemo:2 device keeps the id
+  - alice: resendenc ${jid.carol08} rs3-$RUN 2026-01-01T12:00:00+02:00 s3 resend to carol $RUN
+    save: s3
+  - expect: {s3.msg_id: "rs3-$RUN"}
+  - carol08: wait message
+    match: {id: "rs3-$RUN"}
+    expect: {version: omemo2, body: "s3 resend to carol $RUN", delay: "2026-01-01T10:00:00+00:00"}

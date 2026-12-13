@@ -121,35 +121,26 @@ class MessageExtensionsMixin:
                     await session_manager.refresh_device_lists(recipient_jid.bare)
 
                 # Encrypt the message
-                # slixmpp-omemo creates NEW message stanzas with NEW IDs (via stream.new_id())
-                # The original message ID is NOT preserved to avoid duplicate ID usage
-                messages, encryption_errors = await xep_0384.encrypt_message(msg, recipient_jids)
+                # The encrypted stanza keeps the message ID
+                encrypted_msg, encryption_errors = await xep_0384.encrypt_message(msg, recipient_jids)
 
                 if encryption_errors:
                     self.logger.warning(f"Encryption errors: {encryption_errors}")
 
-                if not messages:
+                if encrypted_msg is None:
                     raise RuntimeError("Encryption produced no messages")
 
-                # Send encrypted versions and capture last message ID
-                last_msg_id = None
-                for namespace, encrypted_msg in messages.items():
-                    encrypted_msg['eme']['namespace'] = namespace
-                    encrypted_msg['eme']['name'] = self['xep_0380'].mechanisms.get(namespace, 'OMEMO')
+                # Add origin-id for message tracking (XEP-0359)
+                # MUST be set on the encrypted message, not the original!
+                encrypted_msg['origin_id']['id'] = encrypted_msg['id']
 
-                    # Add origin-id for message tracking (XEP-0359)
-                    # MUST be set on the encrypted message, not the original!
-                    encrypted_msg['origin_id']['id'] = encrypted_msg['id']
+                # Re-add receipt request and markable to encrypted message (XEP-0184, XEP-0333)
+                encrypted_msg['request_receipt'] = True
+                encrypted_msg['markable'] = True
 
-                    # Re-add receipt request and markable to encrypted message (XEP-0184, XEP-0333)
-                    encrypted_msg['request_receipt'] = True
-                    encrypted_msg['markable'] = True
-
-                    encrypted_msg.send()
-                    last_msg_id = encrypted_msg['id']
-                    self.logger.info(f"OMEMO-encrypted reply sent to {to_jid} (namespace: {namespace}, id: {last_msg_id})")
-
-                message_id = last_msg_id
+                encrypted_msg.send()
+                message_id = encrypted_msg['id']
+                self.logger.info(f"OMEMO-encrypted reply sent to {to_jid} (namespace: {encrypted_msg['eme']['namespace']}, id: {message_id})")
             except Exception as e:
                 self.logger.exception(f"Failed to encrypt reply: {e}")
                 raise
@@ -292,24 +283,20 @@ class MessageExtensionsMixin:
 
             # Encrypt the correction
             try:
-                messages, encryption_errors = await xep_0384.encrypt_message(stanza, recipient_jids)
+                encrypted_msg, encryption_errors = await xep_0384.encrypt_message(stanza, recipient_jids)
 
                 if encryption_errors:
                     self.logger.warning(f"Encryption errors: {encryption_errors}")
 
-                if not messages:
+                if encrypted_msg is None:
                     raise RuntimeError("Encryption produced no messages")
 
-                # Send all encrypted versions with replace element added
-                for namespace, encrypted_msg in messages.items():
-                    encrypted_msg['eme']['namespace'] = namespace
-                    encrypted_msg['eme']['name'] = self['xep_0380'].mechanisms.get(namespace, 'OMEMO')
-                    # Add origin-id for message tracking (XEP-0359)
-                    encrypted_msg['origin_id']['id'] = encrypted_msg['id']
-                    # Add replace element to encrypted message (must be outside <encrypted>)
-                    encrypted_msg['replace']['id'] = message_id
-                    encrypted_msg.send()
-                    self.logger.info(f"OMEMO-encrypted correction sent to {jid} (namespace: {namespace}, replaced: {message_id})")
+                # Add origin-id for message tracking (XEP-0359)
+                encrypted_msg['origin_id']['id'] = encrypted_msg['id']
+                # Add replace element to encrypted message (must be outside <encrypted>)
+                encrypted_msg['replace']['id'] = message_id
+                encrypted_msg.send()
+                self.logger.info(f"OMEMO-encrypted correction sent to {jid} (namespace: {encrypted_msg['eme']['namespace']}, replaced: {message_id})")
 
             except Exception as e:
                 self.logger.exception(f"Failed to encrypt correction: {e}")

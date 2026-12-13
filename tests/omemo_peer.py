@@ -3,7 +3,8 @@
 
 It sends omemo:2 with SCE (XEP-0420), which slixmpp-omemo 2.1 cannot do, so
 drunk_xmpp can be tested as the receiver of omemo:2 and of stanzas with both
-OMEMO elements. It only sends; incoming messages are not read.
+OMEMO elements. It also decrypts incoming OMEMO messages (drunk_xmpp as the
+sender).
 
 The runner starts it for accounts with "peer" (see tests/drunk_scenario.py):
     venv/bin/python tests/omemo_peer.py --jid carol@localhost/carol08 --versions 08
@@ -14,20 +15,26 @@ The runner starts it for accounts with "peer" (see tests/drunk_scenario.py):
 JSON lines on stdin and stdout, the request and reply form of
 tests/test-drunk-xmpp.py --json (replies only, no event lines):
     {"id": 1, "cmd": "wait", "event": "ready"}   event: ready, omemo_ready, device_id
+    {"id": 6, "cmd": "wait", "event": "message", "match": {"body": "hi"}, "timeout": 10}
     {"id": 2, "cmd": "send", "args": ["[flags] <jid> <body>"]}
     {"id": 3, "cmd": "join", "args": ["<room> <nick>"]}
     {"id": 4, "cmd": "sendmuc", "args": ["[flags] <room> <body>"]}
     {"id": 5, "cmd": "quit"}
-flags: --first 2|03, --sce-from <jid>, --sce-to <jid>|none, --drop-keys <jid>
+flags: --first 2|03, --sce-from <jid>, --sce-to <jid>|none, --drop-keys <jid>|all
 send and sendmuc send one stanza with the elements the session manager
 gives. --first sets the version that a device on both device lists gets:
 2 (default) or 03; the elements are in this order too. --sce-from writes
 another JID into the SCE <from> (negative test). --sce-to writes a <to>
 (1:1 has none by default, like bisat; QXmpp writes one); "none" leaves out
 the <to> of a group chat (negative test). --drop-keys removes the keys of
-a JID from the omemo:2 element (negative test). The reply has msg_id,
+a JID from the omemo:2 element, "all" every <keys> (a broken element;
+negative tests). The reply has msg_id,
 elements (short names in stanza order: omemo2, omemo03), omemo2_keys and
 omemo03_keys (bare JID -> number of keys in that element) and errors.
+"message" (OMEMO messages only; match as in the tool, "body~" means
+contains) has from, type, id, room, nick, delay, elements, decrypt_failed,
+error, version (the element it decrypted: omemo2 or omemo03), body, and
+for omemo2 sce_from and sce_to (the JIDs in the SCE envelope).
 """
 
 import argparse
@@ -183,7 +190,10 @@ class Peer(ClientXMPP):
         self.register_plugin('xep_0384', {'state_path': state_path})
         self.add_event_handler('session_start', self.on_start)
         self.add_event_handler('failed_auth', self.on_failed_auth)
+        self.add_event_handler('message', self.on_message)
         self.started = asyncio.get_running_loop().create_future()
+        self.events = []       # "message" events not yet taken by a wait
+        self.changed = asyncio.Event()
 
     async def on_start(self, _event):
         self.send_presence()
@@ -196,6 +206,83 @@ class Peer(ClientXMPP):
     def on_failed_auth(self, _event):
         if not self.started.done():
             self.started.set_exception(RuntimeError('authentication failed'))
+
+    async def on_message(self, msg):
+        """Decrypt an incoming OMEMO message and keep it as a "message" event."""
+        tags = {f'{{{ns}}}encrypted': SHORT[ns] for ns in (TW, OLD)}
+        elements = [tags[child.tag] for child in msg.xml if child.tag in tags]
+        if not elements:
+            return
+        ev = {'event': 'message', 'from': str(msg['from']), 'type': msg['type'],
+              'id': msg['id'], 'elements': elements}
+        sender = msg['from'].bare
+        if msg['type'] == 'groupchat':
+            ev.update(room=msg['from'].bare, nick=msg['from'].resource)
+            sender = self.plugin['xep_0045'].get_jid_property(
+                JID(msg['from'].bare), msg['from'].resource, 'jid')
+            sender = JID(sender).bare if sender else None
+        if msg['delay']['stamp']:
+            ev['delay'] = msg['delay']['stamp'].isoformat()
+        try:
+            ev.update(await self.decrypt(msg, sender), decrypt_failed=False)
+        except Exception as e:  # a failed decrypt is a result here
+            log.exception('decrypt failed')
+            ev.update(decrypt_failed=True, error=f'{type(e).__name__}: {e}')
+        self.events = self.events[-500:] + [{k: v for k, v in ev.items() if v is not None}]
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def decrypt(self, msg, sender) -> dict:
+        """Body of the element that has a key for this device (omemo:2 first)."""
+        if not sender:
+            raise ValueError('no real JID for the sender')
+        sm = await self.plugin['xep_0384'].get_session_manager()
+        for ns in (TW, OLD):
+            elt = msg.xml.find(f'{{{ns}}}encrypted')
+            if elt is None or ns not in NAMESPACES:
+                continue
+            if ns == TW:
+                message = twomemo.etree.parse_message(elt, sender)
+            else:
+                message = await oldmemo.etree.parse_message(elt, sender, self.boundjid.bare, sm)
+            try:
+                plaintext = (await sm.decrypt(message))[0]
+            except omemo.MessageNotForUs:
+                continue
+            if ns == OLD or plaintext is None:
+                return {'version': SHORT[ns], 'body': plaintext.decode('utf-8') if plaintext else None}
+            envelope = ET.fromstring(plaintext)
+            body = envelope.find(f'{{{SCE_NS}}}content/{{jabber:client}}body')
+            sce = {name: envelope.find(f'{{{SCE_NS}}}{name}') for name in ('from', 'to')}
+            return {'version': SHORT[ns], 'body': body.text if body is not None else None,
+                    'sce_from': sce['from'].get('jid') if sce['from'] is not None else None,
+                    'sce_to': sce['to'].get('jid') if sce['to'] is not None else None}
+        raise ValueError('no key for this device')
+
+    async def wait_message(self, match: dict, timeout: float) -> dict:
+        """Take the first "message" event that matches (old or new)."""
+        def matches(ev):
+            for key, want in match.items():
+                have = ev.get(key.rstrip('~'))
+                if key.endswith('~'):
+                    if have is None or str(want) not in str(have):
+                        return False
+                elif have != want and not (isinstance(want, str) and str(have) == want):
+                    return False
+            return True
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            for i, ev in enumerate(self.events):
+                if matches(ev):
+                    return self.events.pop(i)
+            if loop.time() >= deadline:
+                raise TimeoutError(f'no message matches {match}')
+            try:
+                await asyncio.wait_for(self.changed.wait(), deadline - loop.time())
+            except asyncio.TimeoutError:
+                pass
 
     async def send_encrypted(self, line: str, groupchat: bool) -> dict:
         """Encrypt one body for a JID or a room and send one stanza."""
@@ -239,7 +326,7 @@ class Peer(ClientXMPP):
         header = stanza.xml.find(f'{{{TW}}}encrypted/{{{TW}}}header')
         if flags.get('drop-keys') and header is not None:
             for keys in header.findall(f'{{{TW}}}keys'):
-                if keys.get('jid') == JID(flags['drop-keys']).bare:
+                if flags['drop-keys'] == 'all' or keys.get('jid') == JID(flags['drop-keys']).bare:
                     header.remove(keys)
         stanza.send()
         reply = {'msg_id': stanza['id'], 'elements': [SHORT[m.namespace] for m in ordered],
@@ -269,9 +356,12 @@ class Peer(ClientXMPP):
     async def handle(self, req: dict) -> dict:
         cmd = req.get('cmd')
         line = ' '.join(str(a) for a in req.get('args') or [])
+        if cmd == 'wait' and req.get('event') == 'message':
+            return {'event': await self.wait_message(req.get('match') or {},
+                                                     float(req.get('timeout', 10)))}
         if cmd == 'wait':
             if req.get('event') != 'ready':
-                raise ValueError('the peer can only wait for "ready"')
+                raise ValueError('the peer can only wait for "ready" and "message"')
             device_id = await asyncio.wait_for(asyncio.shield(self.started),
                                                float(req.get('timeout', 60)))
             return {'event': {'event': 'ready', 'jid': self.boundjid.bare,
