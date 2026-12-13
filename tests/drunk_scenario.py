@@ -75,6 +75,10 @@ Steps:
     known_fail: "why"   a failure prints XFAIL (not FAIL); a pass XPASS.
     confirm: DELETE     passed to commands that ask for it.
     sleep: 1.5          runner waits (no account).
+    log_mark: bob       (no account) marks the end of logs-bob/drunk-xmpp.log.
+    log_check: bob      fails if that log has WARNING or ERROR lines of
+                        drunk-xmpp.client after the last log_mark of bob
+                        (no mark: whole log).
 Rig peers (peer: qx2, qxauto): devices of the xmpp-compat rig, set
 XMPP_COMPAT=<rig checkout>. Both are qxpeer (QXmpp, Kaidan's library;
 omemo:2 only or QXmpp's automatic mode). The runner copies the binary to
@@ -560,6 +564,8 @@ def write_conf(path, jid, password, omemo_dir):
 # ------------------------------------------------------------------ values
 
 VAR_RE = re.compile(r'\$\{([^}]+)\}|\$RUN\b')
+# WARNING and ERROR lines of drunk_xmpp in drunk-xmpp.log (for log_check)
+LOG_PROBLEM_RE = re.compile(r'\S+ \S+ - drunk-xmpp\.client - (WARNING|ERROR|CRITICAL) - ')
 
 
 def lookup(values, ref, allow_none=False):
@@ -657,6 +663,7 @@ class Scenario:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.clients = {}
         self.ready_reps = {}   # account -> "ready" reply taken in setup()
+        self.log_marks = {}    # account -> size of its drunk-xmpp.log at log_mark
         self.prosody = None
         self.relay = None      # Relay for rig peers (False: copied, not started)
         self.counts = {'PASS': 0, 'FAIL': 0, 'XFAIL': 0, 'XPASS': 0}
@@ -838,6 +845,19 @@ class Scenario:
                 bad = check_expect(exp, get)
                 if bad:
                     reason = '; '.join(bad)
+            elif 'log_mark' in step:
+                label = f'log_mark {step["log_mark"]}'
+                log = self.dir / f'logs-{step["log_mark"]}' / 'drunk-xmpp.log'
+                self.log_marks[step['log_mark']] = log.stat().st_size
+            elif 'log_check' in step:
+                label = f'log_check {step["log_check"]}'
+                log = self.dir / f'logs-{step["log_check"]}' / 'drunk-xmpp.log'
+                with open(log, 'rb') as f:
+                    f.seek(self.log_marks.get(step['log_check'], 0))
+                    lines = f.read().decode('utf-8', 'replace').splitlines()
+                bad = [l for l in lines if LOG_PROBLEM_RE.match(l)]
+                if bad:
+                    reason = f'{len(bad)} lines, first: {bad[0][:200]}'
             elif 'sleep' in step:
                 label = f'sleep {step["sleep"]}'
                 time.sleep(float(step['sleep']))

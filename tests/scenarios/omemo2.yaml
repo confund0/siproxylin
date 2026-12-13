@@ -1,7 +1,7 @@
 # omemo:2 (SCE) and stanzas with both OMEMO elements, drunk_xmpp (bob) as
 # the receiver. The senders are tests/omemo_peer.py devices of carol:
-# carol08 (omemo:2 only), caroldual (both), carol03 (0.3 only, never sends:
-# its device on carol's 0.3 list makes the dual sender add a 0.3 element).
+# carol08 (omemo:2 only), caroldual (both), carol03 (0.3 only; its device on
+# carol's 0.3 list makes the dual sender add a 0.3 element).
 # bob08 is an omemo:2-only device of bob. --first 03 gives a device on both
 # lists the 0.3 element; then only bob08 of bob is in the omemo:2 element.
 # bob08 and bobdual (both versions) send as bob: bob gets the sent carbons.
@@ -156,6 +156,7 @@ steps:
     expect: {body: "s2 alice to bob $RUN", encrypted: true, decrypt_failed: false}
   - bob08: wait message
     match: {id: "${s2.msg_id}"}
+    save: alicedev
     expect: {version: omemo2, body: "s2 alice to bob $RUN", elements: [omemo03, omemo2]}
   - bobdual: wait message
     match: {id: "${s2.msg_id}"}
@@ -168,3 +169,179 @@ steps:
   - carol08: wait message
     match: {id: "rs3-$RUN"}
     expect: {version: omemo2, body: "s3 resend to carol $RUN", delay: "2026-01-01T10:00:00+00:00"}
+
+  # new omemo:2 session from the peer, as Kaidan after a crash (2026-12-13):
+  # one empty message with kex (no payload, no body), then a text without kex
+  - log_mark: bob
+  - log_mark: alice
+  - carol08: send ${jid.bob} k1 before new session $RUN
+    save: k1
+  - bob: wait message
+    match: {body: "k1 before new session $RUN", encrypted: true}
+    expect: {id: "${k1.msg_id}", decrypt_failed: false}
+  - bob: sendenc ${jid.carol08} k2 bob device $RUN
+    save: k2
+  - carol08: wait message
+    match: {id: "${k2.msg_id}"}
+    save: bobdev
+    expect: {version: omemo2, decrypt_failed: false}
+  - carol08: session replace ${jid.bob} ${bobdev.device}
+    expect: {errors: []}
+  - carol08: session confirm ${jid.bob} ${bobdev.device}
+  - carol08: send ${jid.bob} k3 after empty kex $RUN
+    save: k3
+    expect: {kex_rids!~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${k3.msg_id}"}
+    expect: {body: "k3 after empty kex $RUN", decrypt_failed: false}
+  # decrypted once: no second event for the same stanza
+  - bob: wait message
+    match: {id: "${k3.msg_id}"}
+    timeout: 3
+    expect_fail: true
+
+  # control: the new session in the text itself (kex), then a text without kex
+  - carol08: session drop ${jid.bob} ${bobdev.device}
+  - carol08: send ${jid.bob} k4 new session in text $RUN
+    save: k4
+    expect: {kex_rids~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${k4.msg_id}"}
+    expect: {body: "k4 new session in text $RUN", decrypt_failed: false}
+  - carol08: session confirm ${jid.bob} ${bobdev.device}
+  - carol08: send ${jid.bob} k5 after kex text $RUN
+    save: k5
+    expect: {kex_rids!~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${k5.msg_id}"}
+    expect: {body: "k5 after kex text $RUN", decrypt_failed: false}
+
+  # the same with 0.3: carol03 replaces its session with an empty message
+  - carol03: wait message
+    match: {id: "${k2.msg_id}"}
+    expect: {version: omemo03, device: "${bobdev.device}"}
+  - carol03: session replace ${jid.bob} ${bobdev.device}
+    expect: {errors: []}
+  - carol03: session confirm ${jid.bob} ${bobdev.device}
+  - carol03: send ${jid.bob} k6 03 after empty kex $RUN
+    save: k6
+    expect: {elements: [omemo03], kex_rids!~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${k6.msg_id}"}
+    expect: {body: "k6 03 after empty kex $RUN", decrypt_failed: false}
+
+  # new omemo:2 session in content without a body (as Kaidan's encrypted
+  # chat states): no event at bob, the next text without kex decrypts
+  - carol08: session drop ${jid.bob} ${bobdev.device}
+  - carol08: send --content state ${jid.bob}
+    save: c1
+    expect: {elements: [omemo2], kex_rids~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${c1.msg_id}"}
+    timeout: 3
+    expect_fail: true
+  - carol08: session confirm ${jid.bob} ${bobdev.device}
+  - carol08: send ${jid.bob} c2 after chat state $RUN
+    save: c2
+    expect: {kex_rids!~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${c2.msg_id}"}
+    expect: {body: "c2 after chat state $RUN", decrypt_failed: false}
+
+  # the same content with an empty <body/>: the message handler takes it,
+  # no event
+  - carol08: send --content empty ${jid.bob}
+    save: c5
+  - bob: wait message
+    match: {id: "${c5.msg_id}"}
+    timeout: 3
+    expect_fail: true
+
+  # message without body and without a key for bob: no event
+  - carol08: send --drop-keys ${jid.bob} --content state ${jid.bob}
+    save: c3
+    expect: {elements: [omemo2], omemo2_keys!~: "bob@localhost"}
+  - bob: wait message
+    match: {id: "${c3.msg_id}"}
+    timeout: 3
+    expect_fail: true
+
+  # bob08 (bob's account) replaces its session with alice: alice takes in the
+  # empty message, bob gets its carbon without a key for bob
+  - bob08: session replace ${jid.alice} ${alicedev.device}
+    expect: {errors: []}
+  - bob08: session confirm ${jid.alice} ${alicedev.device}
+  - bob08: send ${jid.alice} k7 after empty kex to alice $RUN
+    save: k7
+    expect: {kex_rids!~: "${alicedev.device}"}
+  - alice: wait message
+    match: {id: "${k7.msg_id}"}
+    expect: {body: "k7 after empty kex to alice $RUN", decrypt_failed: false}
+  - bob: wait message
+    match: {id: "${k7.msg_id}", source: carbon}
+    expect: {body: "k7 after empty kex to alice $RUN", carbon_type: sent, decrypt_failed: false}
+
+  # sent carbon without body, with a key for bob: no event at bob or alice
+  - bob08: send --content state ${jid.alice}
+    save: c4
+    expect: {omemo2_keys~: "bob@localhost"}
+  - bob: wait message
+    match: {id: "${c4.msg_id}"}
+    timeout: 3
+    expect_fail: true
+  - alice: wait message
+    match: {id: "${c4.msg_id}"}
+    timeout: 1
+    expect_fail: true
+  - bob08: send ${jid.alice} k8 after chat state carbon $RUN
+    save: k8
+  - bob: wait message
+    match: {id: "${k8.msg_id}", source: carbon}
+    expect: {body: "k8 after chat state carbon $RUN", decrypt_failed: false}
+  - alice: wait message
+    match: {id: "${k8.msg_id}"}
+    expect: {body: "k8 after chat state carbon $RUN", decrypt_failed: false}
+
+  # bob08 replaces its session with bob's drunk_xmpp device (empty message
+  # to bob's bare JID): bob decrypts the next sent carbon
+  - bob08: session replace ${jid.bob} ${bobdev.device}
+    expect: {errors: []}
+  - bob08: session confirm ${jid.bob} ${bobdev.device}
+  - bob08: send ${jid.alice} k9 after empty kex to own device $RUN
+    save: k9
+    expect: {kex_rids!~: "${bobdev.device}"}
+  - bob: wait message
+    match: {id: "${k9.msg_id}", source: carbon}
+    expect: {body: "k9 after empty kex to own device $RUN", carbon_type: sent, decrypt_failed: false}
+  - alice: wait message
+    match: {id: "${k9.msg_id}"}
+    expect: {body: "k9 after empty kex to own device $RUN", decrypt_failed: false}
+
+  # cleanup, also after a FAIL: new sessions with kex for every replaced or
+  # confirmed session, so the next run does not start with broken sessions
+  - carol08: session drop ${jid.bob} ${bobdev.device}
+  - carol08: send ${jid.bob} z1 cleanup $RUN
+    save: z1
+  - bob: wait message
+    match: {id: "${z1.msg_id}"}
+    expect: {decrypt_failed: false}
+  - carol03: session drop ${jid.bob} ${bobdev.device}
+  - carol03: send ${jid.bob} z2 cleanup $RUN
+    save: z2
+  - bob: wait message
+    match: {id: "${z2.msg_id}"}
+    expect: {decrypt_failed: false}
+  - bob08: session drop ${jid.alice} ${alicedev.device}
+  - bob08: session drop ${jid.bob} ${bobdev.device}
+  - bob08: send ${jid.alice} z3 cleanup $RUN
+    save: z3
+  - alice: wait message
+    match: {id: "${z3.msg_id}"}
+    expect: {decrypt_failed: false}
+  - bob: wait message
+    match: {id: "${z3.msg_id}", source: carbon}
+    expect: {decrypt_failed: false}
+
+  # no drunk_xmpp warning or error since the log marks
+  - log_check: bob
+  - log_check: alice

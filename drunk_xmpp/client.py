@@ -65,6 +65,8 @@ from slixmpp.stanza import Message
 from slixmpp.exceptions import IqError, IqTimeout, PresenceError
 from slixmpp.plugins import register_plugin
 from slixmpp.xmlstream import tostring
+from slixmpp.xmlstream.handler import CoroutineCallback
+from slixmpp.xmlstream.matcher import MatchMany, MatchXPath
 
 # Proxy support using python-socks library (supports HTTP CONNECT and SOCKS5)
 try:
@@ -906,6 +908,13 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
 
         if self.omemo_enabled:
             self.add_event_handler("omemo_initialized", self._on_omemo_initialized)
+            # slixmpp fires "message" only for stanzas with a <body>: OMEMO messages
+            # without one (key exchange, encrypted chat states) need their own handler
+            self.register_handler(CoroutineCallback(
+                'OMEMO message without body',
+                MatchMany([MatchXPath('{jabber:client}message/{%s}encrypted' % ns)
+                           for ns in (oldmemo.oldmemo.NAMESPACE, twomemo.twomemo.NAMESPACE)]),
+                self._on_omemo_without_body))
 
     async def _on_omemo_initialized(self, event):
         """Handler for OMEMO initialization completion."""
@@ -2000,6 +2009,34 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
                 await self.on_message_callback(room, nick, body, metadata, msg)
             except Exception as e:
                 self.logger.exception(f"Error in message callback: {e}")
+
+    async def _on_omemo_without_body(self, msg):
+        """
+        Decrypt a 1:1 OMEMO message that has no <body>, for its session change only.
+
+        Such a message can hold a new session (empty key exchange message) or
+        content without a body. Without this decryption the next message fails.
+        Nothing goes to the callbacks.
+        """
+        # A stanza with a body (also an empty one) goes to _on_private_message:
+        # never decrypt it twice
+        if msg.xml.find('{jabber:client}body') is not None or msg['type'] in ('groupchat', 'error'):
+            return
+        # Own JID too: our other device sends its new session to our bare JID
+        from_jid = msg['from'].bare
+        ids = (msg['stanza_id']['id'], msg['origin_id']['id'], msg.get('id'))
+        try:
+            decrypted = await self._decrypt_omemo_copy(msg, from_jid, ids)
+        except MessageNotForUs:
+            self.logger.debug(f"OMEMO message without body from {from_jid} is not for our device")
+            return
+        except Exception as e:
+            self.logger.warning(f"Failed to decrypt OMEMO message without body from {from_jid}: {e}")
+            return
+        if decrypted is None:
+            self.logger.debug(f"Ignoring failed copy of a decrypted OMEMO message without body from {from_jid}")
+            return
+        self.logger.debug(f"Processed OMEMO message without body from {from_jid} (device {decrypted[1].device_id})")
 
     async def _on_private_message(self, msg):
         """

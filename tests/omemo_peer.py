@@ -19,8 +19,10 @@ tests/test-drunk-xmpp.py --json (replies only, no event lines):
     {"id": 2, "cmd": "send", "args": ["[flags] <jid> <body>"]}
     {"id": 3, "cmd": "join", "args": ["<room> <nick>"]}
     {"id": 4, "cmd": "sendmuc", "args": ["[flags] <room> <body>"]}
+    {"id": 7, "cmd": "session", "args": ["drop|replace|confirm <jid> <device_id>"]}
     {"id": 5, "cmd": "quit"}
-flags: --first 2|03, --sce-from <jid>, --sce-to <jid>|none, --drop-keys <jid>|all
+flags: --first 2|03, --sce-from <jid>, --sce-to <jid>|none, --drop-keys <jid>|all,
+--content state|empty
 send and sendmuc send one stanza with the elements the session manager
 gives. --first sets the version that a device on both device lists gets:
 2 (default) or 03; the elements are in this order too. --sce-from writes
@@ -28,13 +30,25 @@ another JID into the SCE <from> (negative test). --sce-to writes a <to>
 (1:1 has none by default, like bisat; QXmpp writes one); "none" leaves out
 the <to> of a group chat (negative test). --drop-keys removes the keys of
 a JID from the omemo:2 element, "all" every <keys> (a broken element;
-negative tests). The reply has msg_id,
+negative tests). --content state (omemo:2 only) sends a chat state in the
+SCE content and no body, also no fallback body (as Kaidan's encrypted chat
+states); the <body> argument can be left out. --content empty is the same
+with an empty <body/> in the stanza. The reply has msg_id,
 elements (short names in stanza order: omemo2, omemo03), omemo2_keys and
-omemo03_keys (bare JID -> number of keys in that element) and errors.
+omemo03_keys (bare JID -> number of keys in that element), kex_rids (device
+IDs with a key exchange: kex="true" in omemo:2, prekey="true" in 0.3) and
+errors.
+session changes the sessions (all versions of the peer) with one device:
+drop deletes them (the next message builds a new one, with kex); replace
+builds a new one and sends one empty message with kex (no payload, no body;
+library replace_sessions); confirm marks it as confirmed, so the next
+messages have no kex (QXmpp sends no kex after its empty key exchange
+message).
 "message" (OMEMO messages only; match as in the tool, "body~" means
 contains) has from, type, id, room, nick, delay, elements, decrypt_failed,
-error, version (the element it decrypted: omemo2 or omemo03), body, and
-for omemo2 sce_from and sce_to (the JIDs in the SCE envelope).
+error, version (the element it decrypted: omemo2 or omemo03), device (the
+sender device ID), body, and for omemo2 sce_from and sce_to (the JIDs in the
+SCE envelope).
 """
 
 import argparse
@@ -63,6 +77,7 @@ OLD = oldmemo.oldmemo.NAMESPACE
 SHORT = {TW: 'omemo2', OLD: 'omemo03'}
 VERSIONS = {'03': [OLD], '08': [TW], 'dual': [TW, OLD]}
 SCE_NS = 'urn:xmpp:sce:1'
+CHATSTATES_NS = 'http://jabber.org/protocol/chatstates'
 FALLBACK = 'This message is OMEMO encrypted.'
 
 # OMEMO versions of this process, set from --versions before the plugin loads
@@ -151,10 +166,16 @@ register_plugin(PeerOmemo)
 
 
 def sce_envelope(body: str, from_jid: str, to_jid: str = None) -> bytes:
-    """XEP-0420 envelope: body in content, rpad, from; to only for a group chat."""
+    """XEP-0420 envelope: body in content, rpad, from; to only for a group chat.
+
+    body None: a chat state <active/> in content instead of a body.
+    """
     envelope = ET.Element(f'{{{SCE_NS}}}envelope')
     content = ET.SubElement(envelope, f'{{{SCE_NS}}}content')
-    ET.SubElement(content, '{jabber:client}body').text = body
+    if body is None:
+        ET.SubElement(content, f'{{{CHATSTATES_NS}}}active')
+    else:
+        ET.SubElement(content, '{jabber:client}body').text = body
     ET.SubElement(envelope, f'{{{SCE_NS}}}rpad').text = secrets.token_hex(secrets.randbelow(16) + 1)
     ET.SubElement(envelope, f'{{{SCE_NS}}}from', jid=from_jid)
     if to_jid:
@@ -171,12 +192,14 @@ def parse_line(line: str):
         flags[parts[0][2:]] = parts[1]
         rest = parts[2]
     target, _, body = rest.partition(' ')
-    unknown = set(flags) - {'first', 'sce-from', 'sce-to', 'drop-keys'}
+    unknown = set(flags) - {'first', 'sce-from', 'sce-to', 'drop-keys', 'content'}
     if unknown:
         raise ValueError(f'unknown flags: {sorted(unknown)}')
     if flags.get('first', '2') not in ('2', '03'):
         raise ValueError('--first takes 2 or 03')
-    if not target or not body:
+    if flags.get('content', 'state') not in ('state', 'empty'):
+        raise ValueError('--content takes state or empty')
+    if not target or not (body or 'content' in flags):
         raise ValueError('want: [flags] <jid> <body>')
     return flags, target, body
 
@@ -246,15 +269,17 @@ class Peer(ClientXMPP):
             else:
                 message = await oldmemo.etree.parse_message(elt, sender, self.boundjid.bare, sm)
             try:
-                plaintext = (await sm.decrypt(message))[0]
+                plaintext, device = (await sm.decrypt(message))[:2]
             except omemo.MessageNotForUs:
                 continue
             if ns == OLD or plaintext is None:
-                return {'version': SHORT[ns], 'body': plaintext.decode('utf-8') if plaintext else None}
+                return {'version': SHORT[ns], 'device': device.device_id,
+                        'body': plaintext.decode('utf-8') if plaintext else None}
             envelope = ET.fromstring(plaintext)
             body = envelope.find(f'{{{SCE_NS}}}content/{{jabber:client}}body')
             sce = {name: envelope.find(f'{{{SCE_NS}}}{name}') for name in ('from', 'to')}
-            return {'version': SHORT[ns], 'body': body.text if body is not None else None,
+            return {'version': SHORT[ns], 'device': device.device_id,
+                    'body': body.text if body is not None else None,
                     'sce_from': sce['from'].get('jid') if sce['from'] is not None else None,
                     'sce_to': sce['to'].get('jid') if sce['to'] is not None else None}
         raise ValueError('no key for this device')
@@ -287,6 +312,10 @@ class Peer(ClientXMPP):
     async def send_encrypted(self, line: str, groupchat: bool) -> dict:
         """Encrypt one body for a JID or a room and send one stanza."""
         flags, target, body = parse_line(line)
+        if 'content' in flags:
+            if OLD in NAMESPACES:
+                raise ValueError('--content: omemo:2 only')
+            body = None
         target = JID(target).bare
         own = self.boundjid.bare
         if groupchat:
@@ -316,7 +345,9 @@ class Peer(ClientXMPP):
         messages, errors = await sm.encrypt(frozenset(recipients), plaintexts,
                                             backend_priority_order=order)
         stanza = self.make_message(mto=target, mtype='groupchat' if groupchat else 'chat',
-                                   mbody=FALLBACK)
+                                   mbody=FALLBACK if body is not None else None)
+        if flags.get('content') == 'empty':
+            ET.SubElement(stanza.xml, '{jabber:client}body')
         stanza.enable('store')
         ordered = sorted(messages, key=lambda m: order.index(m.namespace))
         for m in ordered:
@@ -330,9 +361,34 @@ class Peer(ClientXMPP):
                     header.remove(keys)
         stanza.send()
         reply = {'msg_id': stanza['id'], 'elements': [SHORT[m.namespace] for m in ordered],
+                 'kex_rids': sorted(int(k.get('rid')) for ns, attr in ((TW, 'kex'), (OLD, 'prekey'))
+                                    for k in stanza.xml.iter(f'{{{ns}}}key')
+                                    if k.get(attr) in ('true', '1')),
                  'errors': sorted(f'{type(e).__name__}: {e}' for e in errors)}
         reply.update(await self.key_counts(stanza, sm, recipients | {own}))
         return reply
+
+    async def change_session(self, line: str) -> dict:
+        """session drop|replace|confirm <jid> <device_id> (all versions of the peer)."""
+        action, jid, device_id = (line.split() + ['', '', ''])[:3]
+        if action not in ('drop', 'replace', 'confirm') or not device_id.isdigit():
+            raise ValueError('want: session drop|replace|confirm <jid> <device_id>')
+        jid, device_id = JID(jid).bare, int(device_id)
+        storage = self.plugin['xep_0384'].storage
+        if action in ('drop', 'confirm'):
+            for ns in NAMESPACES:
+                key = f'/{ns}/{jid}/{device_id}'
+                if action == 'drop':
+                    await storage.delete(f'{key}/double_ratchet')
+                else:
+                    await storage.store(f'{key}/confirmed', True)
+            return {}
+        sm = await self.plugin['xep_0384'].get_session_manager()
+        device = next((d for d in await sm.get_device_information(jid) if d.device_id == device_id), None)
+        if device is None:
+            raise ValueError(f'no device {device_id} of {jid}')
+        errors = await sm.replace_sessions(device)
+        return {'errors': sorted(f'{ns}: {type(e).__name__}: {e}' for ns, e in errors.items())}
 
     @staticmethod
     async def key_counts(stanza, sm, jids) -> dict:
@@ -371,6 +427,8 @@ class Peer(ClientXMPP):
             return await self.send_encrypted(line, groupchat=False)
         if cmd == 'sendmuc':
             return await self.send_encrypted(line, groupchat=True)
+        if cmd == 'session':
+            return await self.change_session(line)
         if cmd == 'join':
             room, _, nick = line.partition(' ')
             await self.plugin['xep_0045'].join_muc_wait(JID(room), nick.strip(), maxstanzas=0,
