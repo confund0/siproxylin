@@ -34,10 +34,12 @@ import json
 import sys
 import traceback
 import warnings
+from copy import copy
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Callable, FrozenSet, Set, Any
+from typing import Dict, List, Optional, Callable, FrozenSet, Set, Any, Tuple
 from dataclasses import dataclass, field
+from xml.etree import ElementTree as ET
 
 # Apply slixmpp patches BEFORE importing slixmpp
 from drunk_xmpp.slixmpp_patches import (
@@ -57,7 +59,7 @@ apply_xep0363_upload_proxy_patch()
 
 # import aiohttp  # Not currently used
 from slixmpp import ClientXMPP
-from slixmpp.jid import JID
+from slixmpp.jid import JID, InvalidJID
 from slixmpp.stanza import Message
 from slixmpp.exceptions import IqError, IqTimeout, PresenceError
 from slixmpp.plugins import register_plugin
@@ -70,8 +72,13 @@ except ImportError:
     PROXY_AVAILABLE = False
 
 # OMEMO imports
+from omemo.session_manager import MessageNotForUs, SenderNotFound
 from omemo.storage import Storage, Maybe, Just, Nothing
 from omemo.types import JSONType, DeviceInformation
+import oldmemo
+import oldmemo.etree
+import twomemo
+import twomemo.etree
 from slixmpp_omemo import XEP_0384, TrustLevel
 
 # Local imports
@@ -90,6 +97,8 @@ from . import xep_0428
 # Namespaces in MUC invites (Prosody adds jabber:x:conference to mediated invites)
 MUC_USER_NS = 'http://jabber.org/protocol/muc#user'
 CONFERENCE_NS = 'jabber:x:conference'
+# XEP-0420 (Stanza Content Encryption): omemo:2 plaintext is such an envelope
+SCE_NS = 'urn:xmpp:sce:1'
 
 
 @dataclass
@@ -282,6 +291,123 @@ class XEP_0384Impl(XEP_0384):
                 device.identity_key,
                 TrustLevel.TRUSTED.value
             )
+
+    async def decrypt_message(self, stanza: Message) -> Tuple[Message, DeviceInformation]:
+        """
+        Decrypt an OMEMO message with a 0.3 element, an omemo:2 element or both.
+
+        slixmpp-omemo 2.1 drops a stanza with both elements and cannot read
+        omemo:2 (no SCE). The omemo:2 element is tried first; if it has no key
+        for us, the 0.3 element. Returns a copy of the stanza (decrypted body
+        instead of the fallback body) and the sender device, like the library.
+        A failed SCE check raises ValueError.
+        """
+        from_jid = stanza.get_from()
+        is_groupchat = stanza.get_type() == "groupchat"
+        if is_groupchat:
+            # The sender's device list is under the real JID, as in the library
+            xep_0045 = self.xmpp["xep_0045"]
+            if not xep_0045:
+                raise ValueError("Attempt to decrypt groupchat message but XEP-0045 is not loaded")
+            real_jid = xep_0045.get_jid_property(JID(from_jid.bare), from_jid.resource, "jid")
+            if real_jid is None:
+                raise SenderNotFound(f"Couldn't find real JID of sender from groupchat JID {from_jid}")
+            sender_bare_jid = JID(real_jid).bare
+        else:
+            sender_bare_jid = from_jid.bare
+
+        namespaces = (twomemo.twomemo.NAMESPACE, oldmemo.oldmemo.NAMESPACE)
+        elements = {}
+        for ns in namespaces:
+            found = stanza.xml.findall(f"{{{ns}}}encrypted")
+            if len(found) > 1:
+                raise ValueError(f"Stanza contains multiple encrypted elements in the {ns} namespace")
+            if found:
+                elements[ns] = found[0]
+        if not elements:
+            raise ValueError("No supported encrypted content found in stanza")
+
+        session_manager = await self.get_session_manager()
+        namespace = None
+        not_for_us = None
+        for ns, elt in elements.items():
+            if ns == twomemo.twomemo.NAMESPACE:
+                message = twomemo.etree.parse_message(elt, sender_bare_jid)
+            else:
+                message = await oldmemo.etree.parse_message(
+                    elt, sender_bare_jid, self.xmpp.boundjid.bare, session_manager)
+            try:
+                plaintext, device_information = (await session_manager.decrypt(message))[:2]
+            except MessageNotForUs as e:
+                not_for_us = e
+                continue
+            namespace = ns
+            break
+
+        if namespace is None:
+            # Our own group chat message comes back without a key for us: take the
+            # plaintext from the library cache (filled by encrypt_message, 0.3 body)
+            if not is_groupchat:
+                raise not_for_us
+            plaintext = self._XEP_0384__muc_reflection_cache.pop(stanza["id"], None)
+            if plaintext is None:
+                raise not_for_us
+            namespace = oldmemo.oldmemo.NAMESPACE
+            device_information = (await session_manager.get_own_device_information())[0]
+
+        body = None
+        if plaintext is not None:  # None: empty OMEMO message, no body
+            if namespace == twomemo.twomemo.NAMESPACE:
+                body = self._sce_body(plaintext, stanza, sender_bare_jid)
+            else:
+                body = plaintext.decode("utf-8")
+
+        stanza = copy(stanza)
+        del stanza["body"]
+        if body is not None:
+            stanza["body"] = body
+        return stanza, device_information
+
+    def _sce_body(self, plaintext: bytes, stanza: Message, sender_bare_jid: str) -> Optional[str]:
+        """
+        Check the XEP-0420 envelope of an omemo:2 message and return its body.
+
+        <from> must be the sender. Group chat: <to> must be the room. 1:1: a <to>
+        must be the stanza's recipient (us, or the peer in a sent carbon).
+        rpad, time and other content (only the body is used) are ignored.
+        """
+        try:
+            envelope = ET.fromstring(plaintext)
+        except ET.ParseError as e:
+            raise ValueError(f"SCE envelope is not valid XML: {e}") from e
+        if envelope.tag != f"{{{SCE_NS}}}envelope":
+            raise ValueError(f"SCE plaintext is not an envelope: {envelope.tag}")
+
+        def affix_jid(name: str) -> Optional[str]:
+            # Bare JID of an affix; None if missing, "" if not a JID
+            elt = envelope.find(f"{{{SCE_NS}}}{name}")
+            if elt is None:
+                return None
+            try:
+                return JID(elt.get("jid", "")).bare
+            except InvalidJID:
+                return ""
+
+        sce_from = affix_jid("from")
+        if sce_from != sender_bare_jid:
+            raise ValueError(f"SCE from {sce_from!r} is not the sender {sender_bare_jid}")
+        sce_to = affix_jid("to")
+        if stanza.get_type() == "groupchat":
+            room = stanza.get_from().bare
+            if sce_to != room:
+                raise ValueError(f"SCE to {sce_to!r} is not the room {room}")
+        else:
+            recipient = stanza.get_to().bare or self.xmpp.boundjid.bare
+            if sce_to is not None and sce_to != recipient:
+                raise ValueError(f"SCE to {sce_to!r} is not the recipient {recipient}")
+
+        body = envelope.find(f"{{{SCE_NS}}}content/{{jabber:client}}body")
+        return body.text if body is not None else None
 
 
 # Register our OMEMO plugin implementation
@@ -2232,11 +2358,13 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
                 # Parse OMEMO header to get recipient device IDs
                 try:
                     from xml.etree import ElementTree as ET
-                    encrypted_el = actual_msg.xml.find('.//{eu.siacs.conversations.axolotl}encrypted')
-                    if encrypted_el is not None:
+                    # Both OMEMO versions: our key can be in either element
+                    key_els = (actual_msg.xml.findall('.//{eu.siacs.conversations.axolotl}key')
+                               + actual_msg.xml.findall('.//{urn:xmpp:omemo:2}key'))
+                    if xep_0384.is_encrypted(actual_msg):
                         # Get all recipient device IDs from <key rid="..."> elements
                         recipient_device_ids = set()
-                        for key_el in encrypted_el.findall('.//{eu.siacs.conversations.axolotl}key'):
+                        for key_el in key_els:
                             rid = key_el.attrib.get('rid')
                             if rid:
                                 recipient_device_ids.add(int(rid))
@@ -2430,11 +2558,13 @@ class DrunkXMPP(ClientXMPP, DiscoveryMixin, MessagingMixin, BookmarksMixin, OMEM
                 # Parse OMEMO header to get recipient device IDs
                 try:
                     from xml.etree import ElementTree as ET
-                    encrypted_el = actual_msg.xml.find('.//{eu.siacs.conversations.axolotl}encrypted')
-                    if encrypted_el is not None:
+                    # Both OMEMO versions: our key can be in either element
+                    key_els = (actual_msg.xml.findall('.//{eu.siacs.conversations.axolotl}key')
+                               + actual_msg.xml.findall('.//{urn:xmpp:omemo:2}key'))
+                    if xep_0384.is_encrypted(actual_msg):
                         # Get all recipient device IDs from <key rid="..."> elements
                         recipient_device_ids = set()
-                        for key_el in encrypted_el.findall('.//{eu.siacs.conversations.axolotl}key'):
+                        for key_el in key_els:
                             rid = key_el.attrib.get('rid')
                             if rid:
                                 recipient_device_ids.add(int(rid))

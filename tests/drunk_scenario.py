@@ -31,6 +31,8 @@ Scenario file (YAML):
       bob: {}                  # verbose: true gives logs in every reply (for
       alice2: {jid: alice@localhost/second}   # log_text checks)
       carol: {fresh_keys: true}  # new OMEMO keys (new device) each run
+      carol08: {jid: carol@localhost/carol08, peer: "08"}  # tests/omemo_peer.py, not
+                               # drunk_xmpp: peer "03", "08" or "dual" (quoted)
     rooms:                     # written to Prosody storage before start
       enc: {owner: alice, members: [bob], members_only: true, whois: anyone}
       pw: {owner: alice, password: secret}   # password: letters, digits, "-", "_", "."
@@ -94,6 +96,8 @@ import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / 'tests' / 'test-drunk-xmpp.py'
+PEER = REPO / 'tests' / 'omemo_peer.py'
+PEER_VERSIONS = ('03', '08', 'dual')
 PY = REPO / 'venv' / 'bin' / 'python'
 PROSODY_DIR = REPO / 'tmp' / 'prosody'
 PROSODY_DATA = PROSODY_DIR / 'data'
@@ -276,7 +280,8 @@ def reset_state():
 # ------------------------------------------------------------------ clients
 
 class Client:
-    def __init__(self, run_dir, name, conf, verbose=False):
+    def __init__(self, run_dir, name, args):
+        """args: the script and its options (tests/test-drunk-xmpp.py or tests/omemo_peer.py)."""
         self.name = name
         self.bad = []          # stdout lines that are not JSON
         self.q = queue.Queue()
@@ -286,8 +291,7 @@ class Client:
         self.out = open(run_dir / f'{name}.out', 'w')
         self.err = open(run_dir / f'{name}.err', 'w')
         self.proc = subprocess.Popen(
-            [str(PY), str(TOOL), '--json', '--config', str(conf),
-             '--log-dir', str(run_dir / f'logs-{name}')] + (['--verbose'] if verbose else []),
+            [str(PY)] + args + ['--log-dir', str(run_dir / f'logs-{name}')],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
             text=True, cwd=str(run_dir), env=env, bufsize=1,
             start_new_session=True)  # Ctrl-C goes to the runner only
@@ -524,9 +528,18 @@ class Scenario:
             else:
                 keys = STATE_DIR / name
             keys.mkdir(parents=True, exist_ok=True)
-            conf = self.dir / f'{name}.conf'
-            write_conf(conf, a['jid'], a['password'], keys)
-            self.clients[name] = Client(self.dir, name, conf, bool(a.get('verbose')))
+            if 'peer' in a:
+                if a['peer'] not in PEER_VERSIONS:
+                    raise StepError(f'{name}: peer must be one of {PEER_VERSIONS} (quoted)')
+                args = [str(PEER), '--jid', a['jid'], '--password', a['password'],
+                        '--versions', a['peer'], '--state', str(keys / 'keys.json'),
+                        '--ca-certs', str(CERT)]
+            else:
+                conf = self.dir / f'{name}.conf'
+                write_conf(conf, a['jid'], a['password'], keys)
+                args = [str(TOOL), '--json', '--config', str(conf)] + (
+                    ['--verbose'] if a.get('verbose') else [])
+            self.clients[name] = Client(self.dir, name, args)
 
     @staticmethod
     def wait_ready(c):

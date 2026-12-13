@@ -1,0 +1,110 @@
+# omemo:2 (SCE) and stanzas with both OMEMO elements, drunk_xmpp (bob) as
+# the receiver. The senders are tests/omemo_peer.py devices of carol:
+# carol08 (omemo:2 only), caroldual (both), carol03 (0.3 only, never sends:
+# its device on carol's 0.3 list makes the dual sender add a 0.3 element).
+# bob08 is an omemo:2-only device of bob. --first 03 gives a device on both
+# lists the 0.3 element; then only bob08 of bob is in the omemo:2 element.
+# bob08 and bobdual (both versions) send as bob: bob gets the sent carbons.
+accounts:
+  alice: {}
+  bob: {}
+  bob08: {jid: bob@localhost/bob08, peer: "08"}
+  bobdual: {jid: bob@localhost/bobdual, peer: "dual"}
+  carol08: {jid: carol@localhost/carol08, peer: "08"}
+  caroldual: {jid: carol@localhost/caroldual, peer: "dual"}
+  carol03: {jid: carol@localhost/carol03, peer: "03"}
+rooms:
+  g: {owner: bob, members: [carol08], members_only: true, whois: anyone}
+steps:
+  # omemo:2 only
+  - carol08: send ${jid.bob} t1 omemo2 only $RUN
+    save: t1
+    expect: {elements: [omemo2]}
+  - bob: wait message
+    match: {body: "t1 omemo2 only $RUN", encrypted: true}
+    expect: {id: "${t1.msg_id}", decrypt_failed: false}
+
+  # both elements, bob's key in omemo:2 (none in 0.3)
+  - caroldual: send ${jid.bob} t2 mixed omemo2 first $RUN
+    save: t2
+    expect: {elements: [omemo2, omemo03], omemo03_keys!~: "bob@localhost"}
+  - bob: wait message
+    match: {body: "t2 mixed omemo2 first $RUN", encrypted: true}
+    expect: {id: "${t2.msg_id}", decrypt_failed: false}
+
+  # both elements, bob's key in 0.3: the omemo:2 element has only bob08 of bob
+  - caroldual: send --first 03 ${jid.bob} t3 mixed 03 first $RUN
+    save: t3
+    expect: {elements: [omemo03, omemo2], omemo2_keys: {"bob@localhost": 1, "carol@localhost": 1}}
+  - bob: wait message
+    match: {body: "t3 mixed 03 first $RUN", encrypted: true}
+    expect: {id: "${t3.msg_id}", decrypt_failed: false}
+
+  # SCE <from> is not the sender: not shown as decrypted
+  - carol08: send --sce-from alice@localhost ${jid.bob} t4 forged $RUN
+    save: t4
+  - bob: wait message
+    match: {id: "${t4.msg_id}"}
+    expect: {decrypt_failed: true, body!~: "t4 forged"}
+
+  # 1:1 SCE <to> (QXmpp writes one): must be the recipient
+  - carol08: send --sce-to ${jid.bob} ${jid.bob} t8 to ok $RUN
+    save: t8
+  - bob: wait message
+    match: {body: "t8 to ok $RUN", encrypted: true}
+    expect: {id: "${t8.msg_id}", decrypt_failed: false}
+  - carol08: send --sce-to ${jid.alice} ${jid.bob} t9 wrong to $RUN
+    save: t9
+  - bob: wait message
+    match: {id: "${t9.msg_id}"}
+    expect: {decrypt_failed: true, body!~: "t9 wrong to"}
+
+  # sent carbon with omemo:2 only (bob08 to alice)
+  - bob08: send ${jid.alice} t6 carbon omemo2 $RUN
+    save: t6
+    expect: {elements: [omemo2]}
+  - alice: wait message
+    match: {body: "t6 carbon omemo2 $RUN", encrypted: true}
+  - bob: wait message
+    match: {body: "t6 carbon omemo2 $RUN", source: carbon}
+    expect: {id: "${t6.msg_id}", carbon_type: sent, encrypted: true}
+
+  # sent carbon with both elements, bob's key only in omemo:2 (carol03 gets
+  # the 0.3 element): the carbon check must read the omemo:2 keys too
+  - bobdual: send ${jid.carol08} t7 carbon mixed $RUN
+    save: t7
+    expect: {elements: [omemo2, omemo03], omemo03_keys!~: "bob@localhost"}
+  - bob: wait message
+    match: {body: "t7 carbon mixed $RUN", source: carbon}
+    expect: {id: "${t7.msg_id}", carbon_type: sent, encrypted: true}
+
+  # sent carbon with omemo:2 only and no key for bob's devices: skipped, not
+  # shown as a failed message
+  - bob08: send --drop-keys ${jid.bob} ${jid.alice} t10 carbon not for bob $RUN
+    save: t10
+    expect: {elements: [omemo2], omemo2_keys!~: "bob@localhost"}
+  - alice: wait message
+    match: {body: "t10 carbon not for bob $RUN", encrypted: true}
+  - bob: wait message
+    match: {id: "${t10.msg_id}"}
+    timeout: 3
+    expect_fail: true
+
+  # group chat: omemo:2 with SCE <to> = room
+  - bob: join ${room.g} bob
+  - bob: wait muc_joined
+    match: {room: "${room.g}"}
+  - carol08: join ${room.g} carol08
+  - sleep: 1
+  - carol08: sendmuc ${room.g} t5 group omemo2 $RUN
+    save: t5
+    expect: {elements: [omemo2]}
+  - bob: wait message
+    match: {body: "t5 group omemo2 $RUN", room: "${room.g}"}
+    expect: {encrypted: true, decrypt_failed: false}
+  # group chat without SCE <to>: not shown as decrypted
+  - carol08: sendmuc --sce-to none ${room.g} t11 group no to $RUN
+    save: t11
+  - bob: wait message
+    match: {id: "${t11.msg_id}"}
+    expect: {decrypt_failed: true, body!~: "t11 group no to"}
