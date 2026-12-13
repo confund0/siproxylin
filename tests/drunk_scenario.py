@@ -33,6 +33,7 @@ Scenario file (YAML):
       carol: {fresh_keys: true}  # new OMEMO keys (new device) each run
       carol08: {jid: carol@localhost/carol08, peer: "08"}  # tests/omemo_peer.py, not
                                # drunk_xmpp: peer "03", "08" or "dual" (quoted)
+      carolqx: {jid: carol@localhost/qx2, peer: qx2}  # xmpp-compat rig peer (below)
     rooms:                     # written to Prosody storage before start
       enc: {owner: alice, members: [bob], members_only: true, whois: anyone}
       pw: {owner: alice, password: secret}   # password: letters, digits, "-", "_", "."
@@ -74,6 +75,15 @@ Steps:
     known_fail: "why"   a failure prints XFAIL (not FAIL); a pass XPASS.
     confirm: DELETE     passed to commands that ask for it.
     sleep: 1.5          runner waits (no account).
+Rig peers (peer: qx2, qxauto): devices of the xmpp-compat rig, set
+XMPP_COMPAT=<rig checkout>. Both are qxpeer (QXmpp, Kaidan's library;
+omemo:2 only or QXmpp's automatic mode). The runner copies the binary to
+tmp/rig/ (its logs/ and state/ are there; --reset deletes the state) and
+relays tmp/rig/bisat/tmp/prosody/c2s.sock to 127.0.0.1:15222.
+They know only: wait ready, wait message, send <jid> <body>. The send
+reply has the peer's "sent" event (ns, elements, shape, devices, errors);
+the message event has version (omemo2 or omemo03), decrypt_failed and the
+peer's "received" or "undecryptable" fields. No group chat.
 """
 
 import argparse
@@ -98,6 +108,15 @@ REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / 'tests' / 'test-drunk-xmpp.py'
 PEER = REPO / 'tests' / 'omemo_peer.py'
 PEER_VERSIONS = ('03', '08', 'dual')
+RIG_DIR = REPO / 'tmp' / 'rig'
+RIG_SOCK_DIR = RIG_DIR / 'bisat' / 'tmp' / 'prosody'  # $BISAT/tmp/prosody of the rig peers
+# Rig peer kind -> binary in <rig>/harness (copied to the same path in RIG_DIR), options
+RIG_PEERS = {
+    'qx2': ('live-kaidan/peer/build/qxpeer', ['--mode', 'omemo2']),
+    'qxauto': ('live-kaidan/peer/build/qxpeer', ['--mode', 'auto']),
+}
+RIG_FILES = ('live-kaidan/peer/build/qxpeer',)
+RIG_STATE_DIRS = (RIG_DIR / 'live-kaidan' / 'state',)
 PY = REPO / 'venv' / 'bin' / 'python'
 PROSODY_DIR = REPO / 'tmp' / 'prosody'
 PROSODY_DATA = PROSODY_DIR / 'data'
@@ -107,7 +126,7 @@ RUNS_DIR = REPO / 'tmp' / 'scenario-runs'
 STATE_DIR = REPO / 'tmp' / 'scenario-state'
 DOMAIN = 'localhost'
 MUC = 'conference.localhost'
-TEST_USERS = ('alice', 'bob', 'carol', 'dave')
+TEST_USERS = ('alice', 'bob', 'carol', 'dave', 'erin', 'frank')
 OMEMO_NODE_PREFIXES = ('pep_eu%2esiacs%2econversations%2eaxolotl',
                        'pep_urn%3axmpp%3aomemo%3a2%3a')
 PID_FILE = PROSODY_DIR / 'prosody.pid'
@@ -270,10 +289,11 @@ def clean_omemo_pep(users):
 def reset_state():
     """--reset: delete the kept keys and the OMEMO PEP items (Prosody stopped)."""
     check_no_prosody()  # before any write to Prosody storage
-    if STATE_DIR.is_dir():
-        shutil.rmtree(STATE_DIR)
+    for d in (STATE_DIR,) + RIG_STATE_DIRS:
+        if d.is_dir():
+            shutil.rmtree(d)
     clean_omemo_pep(TEST_USERS)
-    print(f'== reset: deleted {STATE_DIR.relative_to(REPO)}/ content and OMEMO PEP items'
+    print(f'== reset: deleted {STATE_DIR.relative_to(REPO)}/ content, rig peer state and OMEMO PEP items'
           f' of {", ".join(TEST_USERS)}', flush=True)
 
 
@@ -350,6 +370,176 @@ class Client:
         self.out.close()
         self.err.close()
         return self.proc.returncode
+
+
+def match_event(ev, match):
+    """True if the event has the match fields ("key~" means contains)."""
+    for key, want in match.items():
+        have = ev.get(key.rstrip('~'))
+        if key.endswith('~'):
+            if have is None or str(want) not in str(have):
+                return False
+        elif have != want and not (isinstance(want, str) and str(have) == want):
+            return False
+    return True
+
+
+def rig_message(ev):
+    """A rig "received" or "undecryptable" event as a runner "message" event."""
+    return dict(ev, event='message', version=ev.get('ns'),
+                decrypt_failed=ev['event'] == 'undecryptable')
+
+
+class RigClient(Client):
+    """A rig peer (qxpeer). It writes only event lines (ready,
+    sent, received, undecryptable, error, bye) and takes {"cmd": "send",
+    "to", "body"}; request() turns the runner requests into that."""
+
+    def __init__(self, run_dir, name, argv):
+        self.name = name
+        self.bad = []
+        self.events = []       # events not yet taken by a request
+        self.closed = False    # stdout ended
+        self.cond = threading.Condition()
+        env = dict(os.environ, BISAT=str(RIG_DIR / 'bisat'), QT_QPA_PLATFORM='offscreen')
+        self.out = open(run_dir / f'{name}.out', 'w')
+        self.err = open(run_dir / f'{name}.err', 'w')
+        self.proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
+            text=True, cwd=str(run_dir), env=env, bufsize=1, start_new_session=True)
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        for line in self.proc.stdout:
+            self.out.write(line)
+            self.out.flush()
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                self.bad.append(line.rstrip('\n'))
+                continue
+            if isinstance(obj, dict) and obj.get('event'):
+                with self.cond:
+                    self.events.append(obj)
+                    self.cond.notify_all()
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def _take(self, pred, timeout):
+        """Remove and return the first event for which pred is true (None on
+        timeout or exit)."""
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                for i, ev in enumerate(self.events):
+                    if pred(ev):
+                        return self.events.pop(i)
+                left = deadline - time.time()
+                if self.closed or left <= 0:
+                    return None
+                self.cond.wait(left)
+
+    def request(self, req, timeout):
+        cmd, event = req.get('cmd'), req.get('event')
+        if cmd == 'wait' and event == 'ready':
+            ev = self._take(lambda e: e['event'] == 'ready', timeout)
+            if ev is not None:
+                return {'ok': True, 'event': dict(ev, omemo_ready=True)}
+            errors = [e for e in self.events if e['event'] == 'error']
+            if not errors:
+                return None
+            return {'ok': False, 'error': f"{errors[-1].get('where')}: {errors[-1].get('error')}"}
+        if cmd == 'wait' and event == 'message':
+            match = req.get('match') or {}
+            ev = self._take(lambda e: e['event'] in ('received', 'undecryptable')
+                            and match_event(rig_message(e), match), float(req.get('timeout', 10)))
+            if ev is not None:
+                return {'ok': True, 'event': rig_message(ev)}
+            return None if self.closed else {'ok': False, 'error': f'no message matches {match}'}
+        if cmd == 'send':
+            to, _, body = (req.get('args') or [''])[0].partition(' ')
+            try:
+                self.proc.stdin.write(json.dumps({'cmd': 'send', 'to': to, 'body': body}) + '\n')
+                self.proc.stdin.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                return None
+            ev = self._take(lambda e: e['event'] == 'sent' or (
+                e['event'] == 'error' and e.get('where') == 'send'), timeout)
+            if ev is None:
+                return None
+            ok = ev['event'] == 'sent' and ev.get('ok', True)
+            err = None if ok else ev.get('error') or '; '.join(ev.get('errors') or []) or 'not sent'
+            return dict(ev, ok=ok, error=err, msg_id=ev.get('id'))
+        return {'ok': False, 'error': 'a rig peer knows only "wait ready", "wait message", "send"'}
+
+
+class Relay:
+    """Unix socket -> 127.0.0.1:15222: the rig peers dial only the c2s socket."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        path.unlink(missing_ok=True)
+        self.srv = socket.socket(socket.AF_UNIX)
+        self.srv.bind(str(path))
+        self.srv.listen()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            try:
+                up = socket.create_connection(('127.0.0.1', 15222), 5)
+            except OSError:
+                conn.close()
+                continue
+            up.settimeout(None)
+            for a, b in ((conn, up), (up, conn)):
+                threading.Thread(target=self._pump, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def _pump(a, b):
+        try:
+            while data := a.recv(65536):
+                b.sendall(data)
+        except OSError:
+            pass
+        for s in (a, b):  # the other pump then ends too
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        a.close()
+
+    def stop(self):
+        try:
+            self.srv.shutdown(socket.SHUT_RDWR)  # wakes accept()
+        except OSError:
+            pass
+        self.srv.close()
+        self.path.unlink(missing_ok=True)
+
+
+def copy_rig(name, kind):
+    """Copy the rig peer binaries to RIG_DIR with the same layout (they write
+    logs/ and state/ relative to the binary; the rig is read-only here)."""
+    root = os.environ.get('XMPP_COMPAT')
+    if not root:
+        raise StepError(f'{name}: peer {kind} needs XMPP_COMPAT=<xmpp-compat checkout>')
+    for rel in RIG_FILES:
+        src = Path(root) / 'harness' / rel
+        if not src.is_file():
+            raise StepError(f'{name}: rig file missing: {src}')
+        dst = RIG_DIR / rel
+        if dst.exists() and dst.stat().st_mtime == src.stat().st_mtime:
+            continue  # same build (copy2 keeps the mtime); qxpeer is over 200 MB
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    RIG_SOCK_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(CERT, RIG_SOCK_DIR / 'localhost.crt')
 
 
 def write_conf(path, jid, password, omemo_dir):
@@ -468,6 +658,7 @@ class Scenario:
         self.clients = {}
         self.ready_reps = {}   # account -> "ready" reply taken in setup()
         self.prosody = None
+        self.relay = None      # Relay for rig peers (False: copied, not started)
         self.counts = {'PASS': 0, 'FAIL': 0, 'XFAIL': 0, 'XPASS': 0}
         self.console = []
         self.steps_log = open(self.dir / 'steps.jsonl', 'w')
@@ -496,6 +687,9 @@ class Scenario:
             self.accounts[name] = dict(a, jid=jid, bare=bare, user=user,
                                        password=a.get('password') or f'{user}pass')
             self.values['jid'][name] = bare
+            if a.get('peer') in RIG_PEERS and self.relay is None:
+                copy_rig(name, a['peer'])
+                self.relay = False  # copied; started after Prosody
         for key, r in (self.data.get('rooms') or {}).items():
             r = r or {}
             node = subst(str(r.get('node') or f'{key}$RUN'), self.values).lower()
@@ -516,6 +710,11 @@ class Scenario:
             self.values['file'][key] = str(p)
         self.prosody = Prosody(self.dir)
         self.prosody.start()
+        if self.relay is False:
+            try:
+                self.relay = Relay(RIG_SOCK_DIR / 'c2s.sock')
+            except OSError as e:
+                raise StepError(f'rig relay {self.rel(RIG_SOCK_DIR / "c2s.sock")}: {e}')
         last_by_bare = {}  # bare JID -> name of the last started account
         for name, a in self.accounts.items():
             prev = last_by_bare.get(a['bare'])
@@ -523,6 +722,11 @@ class Scenario:
                 # same bare JID: OMEMO device list publishes race; start after "ready"
                 self.ready_reps[prev] = self.wait_ready(self.clients[prev])
             last_by_bare[a['bare']] = name
+            if a.get('peer') in RIG_PEERS:  # keys in RIG_STATE_DIRS
+                binary, opts = RIG_PEERS[a['peer']]
+                argv = [str(RIG_DIR / binary)] + opts + ['--jid', a['jid'], '--password', a['password']]
+                self.clients[name] = RigClient(self.dir, name, argv)
+                continue
             if a.get('fresh_keys'):
                 keys = self.dir / f'{name}-omemo'
             else:
@@ -530,7 +734,8 @@ class Scenario:
             keys.mkdir(parents=True, exist_ok=True)
             if 'peer' in a:
                 if a['peer'] not in PEER_VERSIONS:
-                    raise StepError(f'{name}: peer must be one of {PEER_VERSIONS} (quoted)')
+                    raise StepError(f'{name}: peer must be one of {PEER_VERSIONS}'
+                                    f' (quoted) or {", ".join(RIG_PEERS)}')
                 args = [str(PEER), '--jid', a['jid'], '--password', a['password'],
                         '--versions', a['peer'], '--state', str(keys / 'keys.json'),
                         '--ca-certs', str(CERT)]
@@ -699,6 +904,8 @@ class Scenario:
             if bad:
                 self.counts['FAIL'] += 1
                 self.out(f'FAIL end {name}: {"; ".join(bad)} (see {name}.err)')
+        if self.relay:
+            self.relay.stop()
         if self.prosody:
             self.prosody.stop()
         self.steps_log.close()

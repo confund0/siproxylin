@@ -1,0 +1,55 @@
+# drunk_xmpp against QXmpp (Kaidan's library), 1:1 both ways. Needs the
+# xmpp-compat rig: XMPP_COMPAT=<rig checkout> (see tests/drunk_scenario.py
+# "Rig peers"). Not in the default run (tests/scenarios/*.yaml).
+# The rig devices stay on the device lists, so they use erin and frank,
+# which tests/scenarios/ does not use.
+# erinqx2: omemo:2 only (as Kaidan); erinqxauto: QXmpp automatic mode.
+# frank03: a 0.3-only device of frank (tests/omemo_peer.py), so erinqxauto
+# sends frank one stanza with both elements.
+# No group chat: the rig peers cannot join a room.
+accounts:
+  alice: {}
+  frank: {}
+  frank03: {jid: frank@localhost/frank03, peer: "03"}
+  erinqx2: {jid: erin@localhost/qx2, peer: qx2}
+  erinqxauto: {jid: erin@localhost/qxauto, peer: qxauto}
+steps:
+  # drunk_xmpp -> QXmpp: one stanza for both erin devices; qxauto is on the
+  # 0.3 list too, so it gets 0.3
+  - alice: sendenc ${jid.erinqx2} s1 alice to erin $RUN
+    save: s1
+  - erinqx2: wait message
+    match: {id: "${s1.msg_id}"}
+    timeout: 20
+    expect: {version: omemo2, body: "s1 alice to erin $RUN", decrypt_failed: false}
+  - erinqxauto: wait message
+    match: {id: "${s1.msg_id}"}
+    timeout: 20
+    expect: {version: omemo03, body: "s1 alice to erin $RUN", decrypt_failed: false}
+
+  # QXmpp omemo:2 only -> drunk_xmpp
+  - erinqx2: send ${jid.alice} t1 qx2 to alice $RUN
+    save: t1
+    expect: {ns: omemo2}
+  - alice: wait message
+    match: {body: "t1 qx2 to alice $RUN", encrypted: true}
+    expect: {id: "${t1.msg_id}", decrypt_failed: false}
+
+  # QXmpp auto -> drunk_xmpp
+  - erinqxauto: send ${jid.alice} t2 qxauto to alice $RUN
+    save: t2
+  - alice: wait message
+    match: {body: "t2 qxauto to alice $RUN", encrypted: true}
+    expect: {id: "${t2.msg_id}", decrypt_failed: false}
+
+  # QXmpp auto -> frank (drunk_xmpp and a 0.3-only device): one stanza with
+  # both elements
+  - erinqxauto: send ${jid.frank} t3 qxauto to frank $RUN
+    save: t3
+    expect: {elements~: "{urn:xmpp:omemo:2}encrypted", shape~: "omemo03"}
+  - frank: wait message
+    match: {body: "t3 qxauto to frank $RUN", encrypted: true}
+    expect: {id: "${t3.msg_id}", decrypt_failed: false}
+  - frank03: wait message
+    match: {id: "${t3.msg_id}"}
+    expect: {version: omemo03, body: "t3 qxauto to frank $RUN"}
